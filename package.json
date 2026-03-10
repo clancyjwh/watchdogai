@@ -1,0 +1,77 @@
+/*
+  # Add URL deduplication for scan stories
+
+  1. Changes
+    - Add unique constraint on (user_id, url) combination in scan_stories table
+    - This prevents the same URL from appearing multiple times for a user across different scans
+    
+  2. Notes
+    - Uses a partial unique index to allow the same URL across different users
+    - Existing duplicate URLs will need to be handled before this can be applied
+    - We'll first clean up any existing duplicates by keeping only the most recent story per URL
+*/
+
+-- First, delete duplicate stories, keeping only the most recent one per user+url combination
+WITH duplicates AS (
+  SELECT 
+    scan_stories.id,
+    ROW_NUMBER() OVER (
+      PARTITION BY scans.user_id, scan_stories.url 
+      ORDER BY scan_stories.created_at DESC
+    ) as rn
+  FROM scan_stories
+  JOIN scans ON scan_stories.scan_id = scans.id
+)
+DELETE FROM scan_stories
+WHERE id IN (
+  SELECT id FROM duplicates WHERE rn > 1
+);
+
+-- Add user_id to scan_stories for efficient querying
+ALTER TABLE scan_stories 
+ADD COLUMN IF NOT EXISTS user_id uuid REFERENCES auth.users(id) ON DELETE CASCADE;
+
+-- Backfill user_id from scans table
+UPDATE scan_stories
+SET user_id = scans.user_id
+FROM scans
+WHERE scan_stories.scan_id = scans.id
+AND scan_stories.user_id IS NULL;
+
+-- Make user_id NOT NULL after backfill
+ALTER TABLE scan_stories 
+ALTER COLUMN user_id SET NOT NULL;
+
+-- Create unique index to prevent duplicate URLs per user
+CREATE UNIQUE INDEX IF NOT EXISTS idx_scan_stories_user_url_unique 
+ON scan_stories(user_id, url);
+
+-- Update RLS policies to include user_id check
+DROP POLICY IF EXISTS "Users can view their scan stories" ON scan_stories;
+CREATE POLICY "Users can view their scan stories"
+  ON scan_stories
+  FOR SELECT
+  TO authenticated
+  USING (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "Service role can insert scan stories" ON scan_stories;
+CREATE POLICY "Service role can insert scan stories"
+  ON scan_stories
+  FOR INSERT
+  TO service_role
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Users can update their scan stories" ON scan_stories;
+CREATE POLICY "Users can update their scan stories"
+  ON scan_stories
+  FOR UPDATE
+  TO authenticated
+  USING (user_id = auth.uid())
+  WITH CHECK (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "Users can delete their scan stories" ON scan_stories;
+CREATE POLICY "Users can delete their scan stories"
+  ON scan_stories
+  FOR DELETE
+  TO authenticated
+  USING (user_id = auth.uid());

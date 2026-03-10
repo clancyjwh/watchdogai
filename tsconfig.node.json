@@ -1,0 +1,262 @@
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+};
+
+const MAKE_WEBHOOK_URL = 'https://hook.us2.make.com/pgl69xy425vg3zasl4v0j9qs18ogk9hu';
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 200, headers: corsHeaders });
+  }
+
+  try {
+    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+    const supabase = createClient(supabaseUrl, supabaseKey);
+
+    const authHeader = req.headers.get("Authorization")!;
+    const token = authHeader.replace("Bearer ", "");
+    const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+
+    if (authError || !user) {
+      return new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    const { frequency } = await req.json();
+
+    if (!frequency || !['weekly', 'biweekly', 'monthly'].includes(frequency)) {
+      return new Response(
+        JSON.stringify({ error: "Invalid frequency. Must be 'weekly', 'biweekly', or 'monthly'" }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    console.log(`🚀 Setting up scheduled scan for user ${user.id} with frequency: ${frequency}`);
+
+    // Calculate frequency in days
+    const frequencyDays = frequency === 'weekly' ? 7 : frequency === 'biweekly' ? 14 : 30;
+    const nextScanDate = new Date(Date.now() + frequencyDays * 24 * 60 * 60 * 1000);
+
+    // Update profile with scan frequency and next scheduled scan
+    await supabase
+      .from('profiles')
+      .update({
+        scan_frequency: frequency,
+        next_scheduled_scan: nextScanDate.toISOString()
+      })
+      .eq('id', user.id);
+
+    // Get user's company
+    const { data: userCompany } = await supabase
+      .from('user_companies')
+      .select('company_id')
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    const companyId = userCompany?.company_id;
+
+    // Check if scheduled scan already exists
+    const { data: existingScan } = await supabase
+      .from('scheduled_scans')
+      .select('id')
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    if (existingScan) {
+      // Update existing scheduled scan
+      const { error: updateError } = await supabase
+        .from('scheduled_scans')
+        .update({
+          frequency,
+          frequency_days: frequencyDays,
+          is_active: true,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', existingScan.id);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      console.log(`✅ Updated existing scheduled scan ${existingScan.id}`);
+
+      return new Response(
+        JSON.stringify({
+          success: true,
+          scheduledScanId: existingScan.id,
+          message: 'Scheduled scan updated successfully',
+        }),
+        { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    // Create new scheduled scan
+    const nextRunAt = new Date(Date.now() + frequencyDays * 24 * 60 * 60 * 1000);
+
+    const { data: scheduledScan, error: insertError } = await supabase
+      .from('scheduled_scans')
+      .insert({
+        user_id: user.id,
+        company_id: companyId,
+        frequency,
+        frequency_days: frequencyDays,
+        next_run_at: nextRunAt.toISOString(),
+        webhook_url: MAKE_WEBHOOK_URL,
+        is_active: true,
+      })
+      .select()
+      .single();
+
+    if (insertError) {
+      throw insertError;
+    }
+
+    console.log(`✅ Created scheduled scan ${scheduledScan.id}`);
+
+    // Send initial webhook immediately
+    console.log('📤 Sending initial webhook...');
+
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', user.id)
+      .single();
+
+    const { data: companyData } = await supabase
+      .from('companies')
+      .select('name, description, industry, geographic_focus')
+      .eq('id', companyId)
+      .maybeSingle();
+
+    const { data: rssSources } = await supabase
+      .from('tracked_sources')
+      .select('name, url, rss_feed_url, category')
+      .eq('company_id', companyId)
+      .not('rss_feed_url', 'is', null);
+
+    const { data: competitors } = await supabase
+      .from('companies')
+      .select('name')
+      .neq('id', companyId);
+
+    let monitoringGoals = [];
+    if (profile.monitoring_goals) {
+      monitoringGoals = profile.monitoring_goals.split(',').map((g: string) => g.trim()).filter(Boolean);
+    } else if (profile.onboarding_data?.monitoringGoals && Array.isArray(profile.onboarding_data.monitoringGoals)) {
+      monitoringGoals = profile.onboarding_data.monitoringGoals;
+    }
+
+    if (monitoringGoals.length === 0) {
+      monitoringGoals = ['Industry news', 'New rules and regulations'];
+    }
+
+    const location = [profile.location_city, profile.location_province, profile.location_country]
+      .filter(Boolean)
+      .join(', ') || 'Global';
+
+    const webhookPayload = {
+      scanType: 'initial_scheduled',
+      scheduledScanId: scheduledScan.id,
+      user_id: user.id,
+      userId: user.id,
+      companyId: companyId,
+      timestamp: new Date().toISOString(),
+      company: {
+        name: companyData?.name || profile.company_name || 'Unknown',
+        description: companyData?.description || profile.business_description || '',
+        industry: companyData?.industry || profile.industry || '',
+        location: location,
+        geographicFocus: companyData?.geographic_focus || location,
+      },
+      monitoring: {
+        monitoring_goals: monitoringGoals,
+        areas_of_interest: monitoringGoals.join(', '),
+        businessContext: profile.business_context || [],
+        contentTypes: profile.content_types || [],
+      },
+      sources: {
+        rss: rssSources?.map(s => ({
+          name: s.name,
+          url: s.url,
+          feedUrl: s.rss_feed_url,
+          category: s.category
+        })) || [],
+        competitors: competitors?.map(c => c.name) || [],
+      },
+      scanConfig: {
+        maxResults: profile.max_results_per_scan || 10,
+        frequency: frequency,
+        frequencyDays: frequencyDays,
+        nextRunAt: nextRunAt.toISOString(),
+      },
+      webhookVersion: '1.0',
+      isScheduled: true,
+      isInitial: true,
+    };
+
+    const webhookResponse = await fetch(MAKE_WEBHOOK_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(webhookPayload),
+    });
+
+    const responseText = await webhookResponse.text();
+    let responseData;
+    try {
+      responseData = JSON.parse(responseText);
+    } catch {
+      responseData = { raw: responseText };
+    }
+
+    console.log(`📥 Initial webhook response: ${webhookResponse.status}`);
+
+    // Log the initial webhook response
+    await supabase
+      .from('scheduled_scans')
+      .update({
+        webhook_response_log: [{
+          timestamp: new Date().toISOString(),
+          status: webhookResponse.status,
+          success: webhookResponse.ok,
+          response: responseData,
+          isInitial: true,
+        }],
+        total_runs: 1,
+        successful_runs: webhookResponse.ok ? 1 : 0,
+        failed_runs: webhookResponse.ok ? 0 : 1,
+      })
+      .eq('id', scheduledScan.id);
+
+    return new Response(
+      JSON.stringify({
+        success: true,
+        scheduledScanId: scheduledScan.id,
+        message: 'Scheduled scan created and initial webhook sent',
+        nextRunAt: nextRunAt.toISOString(),
+        initialWebhookStatus: webhookResponse.status,
+        initialWebhookSuccess: webhookResponse.ok,
+      }),
+      { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+    );
+
+  } catch (error) {
+    console.error('❌ Error setting up scheduled scan:', error);
+    return new Response(
+      JSON.stringify({
+        error: error.message,
+        timestamp: new Date().toISOString(),
+      }),
+      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+    );
+  }
+});

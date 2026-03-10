@@ -1,0 +1,278 @@
+import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { createClient } from 'npm:@supabase/supabase-js@2';
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+};
+
+interface RunMeta {
+  generated_at: string;
+  companyName: string;
+  candidates_received: number;
+  unique_candidates_after_dedupe: number;
+  top_stories_requested: number;
+  top_stories_returned: number;
+}
+
+interface ScoreBreakdown {
+  timeliness_0_100: number;
+  alignment_0_100: number;
+  source_quality_0_100: number;
+  acceleration_0_100: number;
+  downstream_consequence_0_100: number;
+}
+
+interface Story {
+  rank: number;
+  headline: string;
+  url: string;
+  source_name: string;
+  published_at: string;
+  content_type: string;
+  primary_label: 'Risk' | 'Opportunity' | 'Both';
+  relevance_score_0_100: number;
+  score_breakdown: ScoreBreakdown;
+  justification: string;
+  headline_short: string;
+  summary: string;
+  key_insights: string[];
+  next_steps: string[];
+  divergence_flag: boolean;
+  divergence_note: string | null;
+}
+
+interface WebhookPayload {
+  userId: string;
+  scanId?: string;
+  run_meta: RunMeta;
+  top_stories: Story[];
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, {
+      status: 200,
+      headers: corsHeaders,
+    });
+  }
+
+  try {
+    const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
+    const supabaseKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+    const supabase = createClient(supabaseUrl, supabaseKey);
+
+    let rawPayload = await req.json();
+    console.log('📥 Received raw webhook payload:', JSON.stringify(rawPayload, null, 2));
+
+    // Extract userId early (could be user_id or userId)
+    let userId = rawPayload.userId || rawPayload.user_id;
+    let scanId = rawPayload.scanId || rawPayload.scan_id;
+
+    // Handle Make.com format: {"Top Stories": "{...JSON string...}"}
+    if (rawPayload['Top Stories'] && typeof rawPayload['Top Stories'] === 'string') {
+      console.log('🔄 Detected Make.com wrapped format, parsing...');
+      let jsonString = rawPayload['Top Stories'];
+
+      // Strip markdown code blocks if present (```json\n...\n```)
+      jsonString = jsonString.replace(/^```json\n/, '').replace(/\n```$/, '').trim();
+
+      const parsed = JSON.parse(jsonString);
+      rawPayload = {
+        ...rawPayload,
+        ...parsed,
+        userId,
+        scanId
+      };
+    }
+
+    const payload: WebhookPayload = rawPayload;
+    console.log('📥 Processed webhook payload:', JSON.stringify(payload, null, 2));
+
+    const { run_meta, top_stories } = payload;
+
+    if (!userId) {
+      console.error('❌ Missing userId in payload');
+      return new Response(
+        JSON.stringify({ error: 'userId or user_id is required' }),
+        {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        }
+      );
+    }
+
+    if (!run_meta || !top_stories) {
+      console.error('❌ Missing run_meta or top_stories in payload');
+      return new Response(
+        JSON.stringify({ error: 'run_meta and top_stories are required' }),
+        {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        }
+      );
+    }
+
+    // Create or update scan record
+    let finalScanId = scanId;
+
+    if (scanId) {
+      // Update existing scan
+      const { error: updateError } = await supabase
+        .from('scans')
+        .update({
+          status: 'completed',
+          completed_at: new Date().toISOString(),
+          run_meta,
+          candidates_received: run_meta.candidates_received,
+          unique_candidates: run_meta.unique_candidates_after_dedupe,
+          stories_returned: run_meta.top_stories_returned,
+        })
+        .eq('id', scanId)
+        .eq('user_id', userId);
+
+      if (updateError) {
+        console.error('❌ Error updating scan:', updateError);
+        throw updateError;
+      }
+    } else {
+      // Create new scan
+      const { data: newScan, error: insertError } = await supabase
+        .from('scans')
+        .insert({
+          user_id: userId,
+          type: 'manual',
+          status: 'completed',
+          started_at: new Date().toISOString(),
+          completed_at: new Date().toISOString(),
+          run_meta,
+          candidates_received: run_meta.candidates_received,
+          unique_candidates: run_meta.unique_candidates_after_dedupe,
+          stories_returned: run_meta.top_stories_returned,
+        })
+        .select()
+        .single();
+
+      if (insertError) {
+        console.error('❌ Error creating scan:', insertError);
+        throw insertError;
+      }
+
+      finalScanId = newScan.id;
+    }
+
+    console.log('✅ Scan record created/updated:', finalScanId);
+
+    // Get user's max results per scan preference
+    const { data: profileData } = await supabase
+      .from('profiles')
+      .select('max_results_per_scan')
+      .eq('id', userId)
+      .maybeSingle();
+
+    const maxResults = profileData?.max_results_per_scan || 10;
+
+    // Get existing story URLs for this user to prevent duplicates
+    const { data: existingStories } = await supabase
+      .from('scan_stories')
+      .select('url')
+      .eq('user_id', userId);
+
+    const existingUrls = new Set(existingStories?.map(s => s.url) || []);
+
+    // Filter out stories with URLs that already exist
+    const newStories = top_stories.filter(story => !existingUrls.has(story.url));
+
+    console.log(`📊 Total stories: ${top_stories.length}, New stories: ${newStories.length}, Duplicates filtered: ${top_stories.length - newStories.length}`);
+
+    let insertedCount = 0;
+
+    if (newStories.length > 0) {
+      // Insert only new stories
+      const storyRecords = newStories.map(story => ({
+        scan_id: finalScanId,
+        user_id: userId,
+        rank: story.rank,
+        headline: story.headline,
+        title: story.headline,
+        url: story.url,
+        source_name: story.source_name,
+        source_type: 'api',
+        published_at: story.published_at,
+        content_type: story.content_type,
+        primary_label: story.primary_label,
+        relevance_score_0_100: story.relevance_score_0_100,
+        relevance_score: Math.round(story.relevance_score_0_100 / 10),
+        score_breakdown: story.score_breakdown,
+        justification: story.justification,
+        headline_short: story.headline_short,
+        summary: story.summary,
+        content_snippet: story.summary,
+        key_insights: story.key_insights,
+        next_steps: story.next_steps,
+        divergence_flag: story.divergence_flag,
+        divergence_note: story.divergence_note,
+      }));
+
+      const { error: storiesError } = await supabase
+        .from('scan_stories')
+        .insert(storyRecords);
+
+      if (storiesError) {
+        console.error('❌ Error inserting stories:', storiesError);
+        throw storiesError;
+      }
+
+      insertedCount = newStories.length;
+      console.log(`✅ Successfully inserted ${insertedCount} new stories`);
+    } else {
+      console.log('ℹ️ No new stories to insert (all were duplicates)');
+    }
+
+    // Now archive all old stories for this user (keeping only the latest scan active)
+    const { data: archiveResult, error: archiveError } = await supabase
+      .rpc('archive_old_stories_for_user', {
+        p_user_id: userId,
+        p_latest_scan_id: finalScanId
+      });
+
+    if (archiveError) {
+      console.error('⚠️ Error archiving old stories:', archiveError);
+    } else {
+      console.log(`✅ Archived ${archiveResult || 0} old stories`);
+    }
+
+    return new Response(
+      JSON.stringify({
+        success: true,
+        scanId: finalScanId,
+        storiesInserted: insertedCount,
+        duplicatesFiltered: top_stories.length - insertedCount,
+      }),
+      {
+        headers: {
+          ...corsHeaders,
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+
+  } catch (error) {
+    console.error('❌ Error processing webhook:', error);
+
+    return new Response(
+      JSON.stringify({
+        error: error instanceof Error ? error.message : String(error),
+        details: error instanceof Error ? error.stack : null,
+      }),
+      {
+        status: 500,
+        headers: {
+          ...corsHeaders,
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+  }
+});

@@ -1,0 +1,32 @@
+/*
+  # Fix scan_stories RLS Policy for Service Role Inserts
+
+  1. Changes
+    - Drop the existing INSERT policy that checks auth.uid()
+    - Create a new INSERT policy that allows both:
+      - Authenticated users inserting their own scan stories
+      - Service role (edge functions) inserting any scan stories
+  
+  2. Security
+    - Users can only insert stories for scans they own
+    - Service role can insert any stories (needed for edge functions)
+*/
+
+-- Drop the existing policy
+DROP POLICY IF EXISTS "System can insert scan stories" ON scan_stories;
+
+-- Create a new policy that works for both authenticated users and service role
+CREATE POLICY "Allow service role and users to insert scan stories"
+  ON scan_stories
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    -- Either the user owns the scan, or this is a service role insert
+    EXISTS (
+      SELECT 1
+      FROM scans
+      WHERE scans.id = scan_stories.scan_id
+      AND scans.user_id = auth.uid()
+    )
+    OR auth.uid() IS NULL  -- Service role doesn't have auth.uid()
+  );

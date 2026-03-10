@@ -1,0 +1,285 @@
+/*
+  # Create Scanning System
+
+  ## Overview
+  This migration creates the complete scanning infrastructure for scheduled and manual scans,
+  including credits, scan results, and story management.
+
+  ## New Tables
+  
+  ### 1. `user_credits`
+  Tracks manual scan credits for each user based on their subscription tier.
+  - `user_id` (uuid, FK to profiles) - User identifier
+  - `credits_remaining` (integer) - Number of manual scans available
+  - `credits_total` (integer) - Total credits in current billing period
+  - `last_reset_at` (timestamptz) - When credits were last reset
+  - `created_at` (timestamptz) - Record creation time
+  - `updated_at` (timestamptz) - Last update time
+
+  ### 2. `scans`
+  Records of all scans (scheduled and manual) performed.
+  - `id` (uuid, PK) - Scan identifier
+  - `user_id` (uuid, FK to profiles) - User who owns the scan
+  - `type` (text) - 'scheduled' or 'manual'
+  - `status` (text) - 'pending', 'running', 'completed', 'failed'
+  - `started_at` (timestamptz) - When scan started
+  - `completed_at` (timestamptz) - When scan finished
+  - `error_message` (text) - Error details if failed
+  - `insights` (jsonb) - Key insights across all topics (3-5 bullets)
+  - `is_read` (boolean) - Whether user has viewed this scan
+  - `created_at` (timestamptz) - Record creation time
+
+  ### 3. `scan_stories`
+  Individual stories discovered in scans, deduplicated across sources.
+  - `id` (uuid, PK) - Story identifier
+  - `scan_id` (uuid, FK to scans) - Parent scan
+  - `title` (text) - Story headline
+  - `url` (text) - Story link
+  - `content_snippet` (text) - Brief excerpt
+  - `source_type` (text) - 'grok', 'serp', 'rss'
+  - `source_name` (text) - Name of the source
+  - `relevance_score` (integer) - AI-generated score (1-10)
+  - `topic_ids` (uuid[]) - Related topics from user's selection
+  - `published_at` (timestamptz) - Original publication date
+  - `created_at` (timestamptz) - When discovered
+
+  ### 4. `source_summaries`
+  Brief summaries for each source in a scan.
+  - `id` (uuid, PK) - Summary identifier
+  - `scan_id` (uuid, FK to scans) - Parent scan
+  - `source_type` (text) - 'grok', 'serp', 'rss'
+  - `source_name` (text) - Name of the source
+  - `summary` (text) - AI-generated brief summary
+  - `story_count` (integer) - Number of stories from this source
+  - `created_at` (timestamptz) - Record creation time
+
+  ## Security
+  - Enable RLS on all tables
+  - Users can only access their own scans, stories, and credits
+  - Restrictive policies for all operations
+*/
+
+-- Create user_credits table
+CREATE TABLE IF NOT EXISTS user_credits (
+  user_id uuid PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+  credits_remaining integer NOT NULL DEFAULT 0,
+  credits_total integer NOT NULL DEFAULT 0,
+  last_reset_at timestamptz DEFAULT now(),
+  created_at timestamptz DEFAULT now(),
+  updated_at timestamptz DEFAULT now()
+);
+
+-- Create scans table
+CREATE TABLE IF NOT EXISTS scans (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  type text NOT NULL CHECK (type IN ('scheduled', 'manual')),
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+  started_at timestamptz DEFAULT now(),
+  completed_at timestamptz,
+  error_message text,
+  insights jsonb,
+  is_read boolean DEFAULT false,
+  created_at timestamptz DEFAULT now()
+);
+
+-- Create scan_stories table
+CREATE TABLE IF NOT EXISTS scan_stories (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  scan_id uuid NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+  title text NOT NULL,
+  url text NOT NULL,
+  content_snippet text,
+  source_type text NOT NULL CHECK (source_type IN ('grok', 'serp', 'rss')),
+  source_name text NOT NULL,
+  relevance_score integer CHECK (relevance_score >= 1 AND relevance_score <= 10),
+  topic_ids uuid[] DEFAULT '{}',
+  published_at timestamptz,
+  created_at timestamptz DEFAULT now()
+);
+
+-- Create source_summaries table
+CREATE TABLE IF NOT EXISTS source_summaries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  scan_id uuid NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+  source_type text NOT NULL CHECK (source_type IN ('grok', 'serp', 'rss')),
+  source_name text NOT NULL,
+  summary text NOT NULL,
+  story_count integer DEFAULT 0,
+  created_at timestamptz DEFAULT now()
+);
+
+-- Create indexes for performance
+CREATE INDEX IF NOT EXISTS idx_scans_user_id ON scans(user_id);
+CREATE INDEX IF NOT EXISTS idx_scans_created_at ON scans(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_scans_is_read ON scans(is_read);
+CREATE INDEX IF NOT EXISTS idx_scan_stories_scan_id ON scan_stories(scan_id);
+CREATE INDEX IF NOT EXISTS idx_scan_stories_relevance ON scan_stories(relevance_score DESC);
+CREATE INDEX IF NOT EXISTS idx_source_summaries_scan_id ON source_summaries(scan_id);
+
+-- Enable RLS
+ALTER TABLE user_credits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE scan_stories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE source_summaries ENABLE ROW LEVEL SECURITY;
+
+-- RLS Policies for user_credits
+CREATE POLICY "Users can view own credits"
+  ON user_credits FOR SELECT
+  TO authenticated
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "Users can update own credits"
+  ON user_credits FOR UPDATE
+  TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "System can insert credits"
+  ON user_credits FOR INSERT
+  TO authenticated
+  WITH CHECK (auth.uid() = user_id);
+
+-- RLS Policies for scans
+CREATE POLICY "Users can view own scans"
+  ON scans FOR SELECT
+  TO authenticated
+  USING (auth.uid() = user_id);
+
+CREATE POLICY "Users can insert own scans"
+  ON scans FOR INSERT
+  TO authenticated
+  WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "Users can update own scans"
+  ON scans FOR UPDATE
+  TO authenticated
+  USING (auth.uid() = user_id)
+  WITH CHECK (auth.uid() = user_id);
+
+-- RLS Policies for scan_stories
+CREATE POLICY "Users can view stories from own scans"
+  ON scan_stories FOR SELECT
+  TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM scans
+      WHERE scans.id = scan_stories.scan_id
+      AND scans.user_id = auth.uid()
+    )
+  );
+
+CREATE POLICY "System can insert scan stories"
+  ON scan_stories FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM scans
+      WHERE scans.id = scan_stories.scan_id
+      AND scans.user_id = auth.uid()
+    )
+  );
+
+-- RLS Policies for source_summaries
+CREATE POLICY "Users can view summaries from own scans"
+  ON source_summaries FOR SELECT
+  TO authenticated
+  USING (
+    EXISTS (
+      SELECT 1 FROM scans
+      WHERE scans.id = source_summaries.scan_id
+      AND scans.user_id = auth.uid()
+    )
+  );
+
+CREATE POLICY "System can insert source summaries"
+  ON source_summaries FOR INSERT
+  TO authenticated
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM scans
+      WHERE scans.id = source_summaries.scan_id
+      AND scans.user_id = auth.uid()
+    )
+  );
+
+-- Function to initialize user credits based on subscription tier
+CREATE OR REPLACE FUNCTION initialize_user_credits()
+RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO user_credits (user_id, credits_remaining, credits_total)
+  VALUES (
+    NEW.id,
+    CASE 
+      WHEN NEW.subscription_tier = 'free' THEN 3
+      WHEN NEW.subscription_tier = 'starter' THEN 10
+      WHEN NEW.subscription_tier = 'professional' THEN 50
+      WHEN NEW.subscription_tier = 'enterprise' THEN 999999
+      ELSE 3
+    END,
+    CASE 
+      WHEN NEW.subscription_tier = 'free' THEN 3
+      WHEN NEW.subscription_tier = 'starter' THEN 10
+      WHEN NEW.subscription_tier = 'professional' THEN 50
+      WHEN NEW.subscription_tier = 'enterprise' THEN 999999
+      ELSE 3
+    END
+  );
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Trigger to auto-create credits on profile creation
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger WHERE tgname = 'on_profile_created_initialize_credits'
+  ) THEN
+    CREATE TRIGGER on_profile_created_initialize_credits
+      AFTER INSERT ON profiles
+      FOR EACH ROW
+      EXECUTE FUNCTION initialize_user_credits();
+  END IF;
+END $$;
+
+-- Function to update credits when subscription tier changes
+CREATE OR REPLACE FUNCTION update_credits_on_tier_change()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NEW.subscription_tier != OLD.subscription_tier THEN
+    UPDATE user_credits
+    SET 
+      credits_total = CASE 
+        WHEN NEW.subscription_tier = 'free' THEN 3
+        WHEN NEW.subscription_tier = 'starter' THEN 10
+        WHEN NEW.subscription_tier = 'professional' THEN 50
+        WHEN NEW.subscription_tier = 'enterprise' THEN 999999
+        ELSE 3
+      END,
+      credits_remaining = CASE 
+        WHEN NEW.subscription_tier = 'free' THEN 3
+        WHEN NEW.subscription_tier = 'starter' THEN 10
+        WHEN NEW.subscription_tier = 'professional' THEN 50
+        WHEN NEW.subscription_tier = 'enterprise' THEN 999999
+        ELSE 3
+      END,
+      last_reset_at = now(),
+      updated_at = now()
+    WHERE user_id = NEW.id;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+-- Trigger to update credits on tier change
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger WHERE tgname = 'on_subscription_tier_changed'
+  ) THEN
+    CREATE TRIGGER on_subscription_tier_changed
+      AFTER UPDATE ON profiles
+      FOR EACH ROW
+      EXECUTE FUNCTION update_credits_on_tier_change();
+  END IF;
+END $$;

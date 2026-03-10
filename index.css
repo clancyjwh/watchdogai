@@ -1,0 +1,43 @@
+export interface ScanStory {
+  id?: string;
+  title: string;
+  url: string;
+  contentSnippet: string;
+  sourceType: 'grok' | 'serp' | 'rss';
+  sourceName: string;
+  relevanceScore?: number;
+  topicIds: string[];
+  publishedAt?: string;
+}
+
+export interface SourceSummary {
+  sourceType: 'grok' | 'serp' | 'rss';
+  sourceName: string;
+  summary: string;
+  storyCount: number;
+}
+
+export interface ScanInsights {
+  bullets: string[];
+  generatedAt: string;
+}
+
+export interface Scan {
+  id: string;
+  userId: string;
+  type: 'scheduled' | 'manual';
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  startedAt: string;
+  completedAt?: string;
+  errorMessage?: string;
+  insights?: ScanInsights;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface UserCredits {
+  userId: string;
+  creditsRemaining: number;
+  creditsTotal: number;
+  lastResetAt: string;
+}

@@ -1,0 +1,21 @@
+/*
+  # Fix Companies Insert Policy
+
+  1. Changes
+    - Drop existing INSERT policy that has incorrect WITH CHECK
+    - Create new INSERT policy that properly allows authenticated users to create companies
+  
+  2. Security
+    - Authenticated users can insert companies
+    - The WITH CHECK clause ensures only authenticated users can insert
+*/
+
+-- Drop the existing insert policy
+DROP POLICY IF EXISTS "Users can insert companies" ON companies;
+
+-- Create a proper insert policy
+CREATE POLICY "Users can insert companies"
+  ON companies
+  FOR INSERT
+  TO authenticated
+  WITH CHECK (true);
